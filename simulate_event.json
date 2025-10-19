@@ -1,0 +1,14 @@
+{
+  "device_id": 1,
+  "sensor_type": "esp32",
+  "case_id": 1,
+  "intruder_type": "human",
+  "raw_payload": {
+    "msg": "manual test",
+    "s1": 1,
+    "s2": 1,
+    "s3": 1,
+    "distances": { "s2": 1700, "s3": 800 }
+  },
+  "timestamp": "2025-10-02T12:00:00Z"
+}

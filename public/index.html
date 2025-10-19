@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html>
+<head>
+<script>
+  async function checkAuth() {
+    const token = localStorage.getItem('token');
+    if (!token) {
+      window.location = '/login.html';
+      return;
+    }
+
+    try {
+      const resp = await fetch('/api/auth/verify', {
+        headers: { 'Authorization': 'Bearer ' + token }
+      });
+
+      if (!resp.ok) {
+        localStorage.removeItem('token');
+        localStorage.removeItem('user');
+        window.location = '/login.html';
+        return;
+      }
+
+      const user = await resp.json();
+      localStorage.setItem('user', JSON.stringify(user));
+
+      if (user.role === 'security' || user.role === 'admin') {
+        document.getElementById('securityControls').style.display = 'block';
+      }
+      if (user.role === 'admin') {
+        document.getElementById('adminControls').style.display = 'block';
+        loadUsers();
+        loadDevices();
+      }
+    } catch (err) {
+      console.error('Auth check failed', err);
+      window.location = '/login.html';
+    }
+  }
+
+  checkAuth();
+</script>
+
+  <title>ESP32 Control Dashboard</title>
+  <style>
+    body { font-family: Arial, sans-serif; padding: 20px; }
+    button { margin: 5px; padding: 10px; }
+    #logs, #events, #usersList, #devicesList { border: 1px solid #ccc; padding: 10px; height: 200px; overflow-y: scroll; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <h1>ESP32 Anti-Trespassing System</h1>
+
+  <button onclick="logout()">Logout</button>
+
+  <div id="securityControls" style="display:none;">
+    <h2>Controls</h2>
+    <button onclick="sendCommand('arm')">ARM</button>
+    <button onclick="sendCommand('disarm')">DISARM</button>
+    <br><br>
+    Volume: <input type="range" min="0" max="100" value="50" onchange="setVolume(this.value)">
+    <span id="volumeVal">50</span>
+
+    <h2>Schedule</h2>
+    Arm at: <input type="time" id="armTime"> 
+    Disarm at: <input type="time" id="disarmTime">
+    <button onclick="setSchedule()">Set Schedule</button>
+  </div>
+
+  <div id="customerView">
+    <h2>System State</h2>
+    <pre id="state"></pre>
+
+    <h2>Logs</h2>
+    <div id="logs"></div>
+
+    <h2>Events</h2>
+    <div id="events"></div>
+  </div>
+
+  <div id="adminControls" style="display:none;">
+    <h2>Admin</h2>
+    <button onclick="createUser()">Add User</button>
+    <button onclick="deleteUser()">Remove User</button>
+    <button onclick="createDevice()">Add Device</button>
+    <button onclick="deleteDevice()">Remove Device</button>
+
+    <h3>Users</h3>
+    <div id="usersList"></div>
+
+    <h3>Devices</h3>
+    <div id="devicesList"></div>
+  </div>
+
+<script>
+  async function fetchState() {
+    const res = await fetch('/api/state');
+    const data = await res.json();
+    document.getElementById('state').textContent = JSON.stringify(data, null, 2);
+  }
+
+  async function fetchLogs() {
+    const res = await fetch('/api/logs');
+    const data = await res.json();
+    const el = document.getElementById('logs');
+    el.innerHTML = data.map(l => `<div>${l}</div>`).join('');
+    el.scrollTop = el.scrollHeight;
+  }
+
+  async function fetchEvents() {
+    try {
+      const res = await fetch("/api/events");
+      const data = await res.json();
+      const el = document.getElementById("events");
+      el.innerHTML = data.map(ev =>
+        `<div>[${ev.ts}] Device:${ev.device_id} Sensor:${ev.sensor_type || '-'} Case:${ev.case_id || '-'} Intruder:${ev.intruder_type || '-'} Payload:${JSON.stringify(ev.raw_payload)} Status:${ev.status}</div>`
+      ).join("");
+      el.scrollTop = el.scrollHeight;
+    } catch (err) {
+      console.error("Error fetching events", err);
+    }
+  }
+
+  async function sendCommand(action) {
+    await fetch('/api/command', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action })
+    });
+  }
+
+  async function setVolume(v) {
+    document.getElementById('volumeVal').textContent = v;
+    await fetch('/api/command', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ volume: v })
+    });
+  }
+
+  async function setSchedule() {
+    const armTime = document.getElementById('armTime').value;
+    const disarmTime = document.getElementById('disarmTime').value;
+    await fetch('/api/schedule', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ armTime, disarmTime })
+    });
+  }
+
+  async function createUser() {
+    const full_name = prompt("Enter full name:");
+    const contact_info = prompt("Enter email/phone:");
+    const role = prompt("Enter role (admin/security/customer):");
+    const password = prompt("Enter password:");
+
+    if (!full_name || !contact_info || !role || !password) return;
+
+    const token = localStorage.getItem('token');
+    const res = await fetch('/api/users', {
+      method: 'POST',
+      headers: { 
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + token
+      },
+      body: JSON.stringify({ full_name, contact_info, role, password })
+    });
+
+    const data = await res.json();
+    alert(JSON.stringify(data));
+    loadUsers();
+  }
+
+  async function deleteUser() {
+    const id = prompt("Enter the user_id of the user to delete:");
+    if (!id) return;
+
+    const token = localStorage.getItem('token');
+    const res = await fetch('/api/users/' + id, {
+      method: 'DELETE',
+      headers: { 'Authorization': 'Bearer ' + token }
+    });
+
+    const data = await res.json();
+    alert(JSON.stringify(data));
+    loadUsers();
+  }
+
+  async function createDevice() {
+    const type = prompt("Enter device type (esp32/pir/ultrasonic/dfplayer/amplifier):");
+    const location = prompt("Enter device location:");
+    const status = prompt("Enter device status (online/offline/tamper/error):", "offline");
+
+    if (!type || !location) return;
+
+    const token = localStorage.getItem('token');
+    const res = await fetch('/api/devices', {
+      method: 'POST',
+      headers: { 
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + token
+      },
+      body: JSON.stringify({ type, location, status })
+    });
+
+    const data = await res.json();
+    alert(JSON.stringify(data));
+    loadDevices();
+  }
+
+  async function deleteDevice() {
+    const id = prompt("Enter the device_id of the device to delete:");
+    if (!id) return;
+
+    const token = localStorage.getItem('token');
+    const res = await fetch('/api/devices/' + id, {
+      method: 'DELETE',
+      headers: { 'Authorization': 'Bearer ' + token }
+    });
+
+    const data = await res.json();
+    alert(JSON.stringify(data));
+    loadDevices();
+  }
+
+  async function loadUsers() {
+    const token = localStorage.getItem('token');
+    const res = await fetch('/api/users', {
+      headers: { 'Authorization': 'Bearer ' + token }
+    });
+    const users = await res.json();
+    document.getElementById('usersList').innerHTML = users
+      .map(u => `<div>ID:${u.user_id} | ${u.full_name} (${u.role}) - ${u.contact_info}</div>`)
+      .join('');
+  }
+
+  async function loadDevices() {
+    const token = localStorage.getItem('token');
+    const res = await fetch('/api/devices', {
+      headers: { 'Authorization': 'Bearer ' + token }
+    });
+    const devices = await res.json();
+    document.getElementById('devicesList').innerHTML = devices
+      .map(d => `<div>ID:${d.device_id} | ${d.type} @ ${d.location} | ${d.status} | Last:${d.last_checkin}</div>`)
+      .join('');
+  }
+
+  function logout() {
+    localStorage.removeItem('token');
+    localStorage.removeItem('user');
+    window.location = '/login.html';
+  }
+
+  // Refresh loop
+  setInterval(() => {
+    fetchState();
+    fetchLogs();
+    fetchEvents();
+    const user = JSON.parse(localStorage.getItem('user') || '{}');
+    if (user.role === 'admin') {
+      loadUsers();
+      loadDevices();
+    }
+  }, 5000);
+
+  // Initial load
+  fetchState();
+  fetchLogs();
+  fetchEvents();
+</script>
+</body>
+</html>

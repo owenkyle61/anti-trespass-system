@@ -1,0 +1,264 @@
+ANTI-TRESPASSING SYSTEM — FULL BUILD & MIGRATION GUIDE
+Project root (local dev): C:\Users\owenk\acoustic-system\web_with_timer_and_roles
+Target cloud stack: Render (Node.js), PlanetScale (MySQL), HiveMQ Cloud (MQTT)
+
+This single-file guide describes **everything** you need to rebuild, run, test, and migrate your system from local development (Mosquitto + MySQL) to the cloud (Render + PlanetScale + HiveMQ Cloud). It assumes you already have working source files in the project folder listed above (server.js, api.js, auth_middleware.js, public/*, etc.). The guide keeps your working code logic unchanged and only instructs precise, minimal config edits where necessary.
+
+--------------------------------------------------------------------------------
+0) PREREQUISITES
+--------------------------------------------------------------------------------
+A. Local machine (Windows) - installed:
+   - Node.js (v16+ recommended). Ensure `node` and `npm` are on PATH.
+   - MySQL Server (or MariaDB). Confirm `mysqld` and `mysql` client installed.
+   - Mosquitto (for local MQTT testing). mosquitto_pub / mosquitto_sub available.
+   - Git and a GitHub account (for pushing to Render).
+   - Arduino IDE or PlatformIO to flash ESP32.
+
+B. Cloud accounts:
+   - Render: https://render.com
+   - PlanetScale: https://planetscale.com
+   - HiveMQ Cloud: https://www.hivemq.com/mqtt-cloud-broker/
+
+C. CLI tools (optional but recommended):
+   - PlanetScale CLI (pscale)
+   - mosquitto_pub / mosquitto_sub
+   - git CLI
+
+--------------------------------------------------------------------------------
+1) FILE INVENTORY
+--------------------------------------------------------------------------------
+Project: C:\Users\owenk\acoustic-system\web_with_timer_and_roles\
+
+| File/Folder | Purpose |
+|--------------|----------|
+| server.js | Main Express web server, initializes MQTT, connects to DB, serves frontend |
+| api.js | All API endpoints (login, users, devices, events, commands) |
+| auth_middleware.js | Verifies JWT token and role-based access |
+| .env | Environment variables for DB, MQTT, secrets |
+| package.json | Node.js dependencies and start scripts |
+| public/index.html | Dashboard (controls, logs, events, volume, etc.) |
+| public/login.html | Login interface (authenticates and stores JWT) |
+| public/* | Any static assets |
+| esp32_sketch.ino | ESP32 firmware (LED for ARM/DISARM, MQTT messaging) |
+
+--------------------------------------------------------------------------------
+2) LOCAL DEV SETUP
+--------------------------------------------------------------------------------
+A) Start MySQL:
+   net start MySQL80
+
+B) Start Mosquitto:
+   "C:\Program Files\mosquitto\mosquitto.exe" -v
+
+C) Start Node.js server:
+   cd /d "C:\Users\owenk\acoustic-system\web_with_timer_and_roles"
+   npm install
+   node server.js
+
+D) Check:
+   - http://localhost:3000 (dashboard)
+   - CMD should show “Connected to MQTT broker” and “DB connected successfully”
+   - Subscribe to MQTT locally:
+     "C:\Program Files\mosquitto\mosquitto_sub.exe" -h 127.0.0.1 -t "#" -v
+
+--------------------------------------------------------------------------------
+3) DATABASE SCHEMA
+--------------------------------------------------------------------------------
+CREATE DATABASE IF NOT EXISTS anti_trespassing;
+USE anti_trespassing;
+
+CREATE TABLE users (
+  user_id INT AUTO_INCREMENT PRIMARY KEY,
+  full_name VARCHAR(100) NOT NULL,
+  role ENUM('admin','security','customer') DEFAULT 'customer',
+  contact_info VARCHAR(100) UNIQUE NOT NULL,
+  password_hash VARCHAR(255) NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE devices (
+  device_id INT AUTO_INCREMENT PRIMARY KEY,
+  type ENUM('esp32','pir','ultrasonic','dfplayer','amplifier') NOT NULL,
+  location VARCHAR(100),
+  status ENUM('online','offline','tamper','error') DEFAULT 'offline',
+  last_checkin TIMESTAMP NULL DEFAULT NULL
+);
+
+CREATE TABLE events (
+  event_id INT AUTO_INCREMENT PRIMARY KEY,
+  device_id INT NOT NULL,
+  user_id INT NULL,
+  sensor_type VARCHAR(50),
+  case_id INT NULL,
+  intruder_type VARCHAR(50),
+  raw_payload JSON NULL,
+  status ENUM('new','reviewed') DEFAULT 'new',
+  ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (device_id) REFERENCES devices(device_id) ON DELETE CASCADE,
+  FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE SET NULL
+);
+
+CREATE TABLE commands (
+  command_id INT AUTO_INCREMENT PRIMARY KEY,
+  device_id INT NOT NULL,
+  command_type VARCHAR(50) NOT NULL,
+  params JSON NULL,
+  status ENUM('pending','ack','failed') DEFAULT 'pending',
+  issued_by INT NULL,
+  issued_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (device_id) REFERENCES devices(device_id) ON DELETE CASCADE,
+  FOREIGN KEY (issued_by) REFERENCES users(user_id) ON DELETE SET NULL
+);
+
+CREATE TABLE schedules (
+  schedule_id INT AUTO_INCREMENT PRIMARY KEY,
+  created_by INT NULL,
+  armTime TIME,
+  disarmTime TIME,
+  status ENUM('active','inactive') DEFAULT 'inactive',
+  FOREIGN KEY (created_by) REFERENCES users(user_id) ON DELETE SET NULL
+);
+
+CREATE TABLE logs (
+  log_id INT AUTO_INCREMENT PRIMARY KEY,
+  message VARCHAR(255),
+  ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+--------------------------------------------------------------------------------
+4) ESP32 FIRMWARE
+--------------------------------------------------------------------------------
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+#define LED_PIN 2
+
+const char* WIFI_SSID = "YourWiFi";
+const char* WIFI_PASS = "YourPassword";
+const char* MQTT_HOST = "192.168.10.23"; // local, or HiveMQ host
+const int MQTT_PORT = 1883;
+
+const char* TOPIC_CMD = "device/esp32/commands";
+const char* TOPIC_STAT = "device/esp32/status";
+
+WiFiClient espClient;
+PubSubClient mqtt(espClient);
+bool armed = false;
+int volumeLevel = 50;
+unsigned long lastStatus = 0;
+
+void setLed() { digitalWrite(LED_PIN, armed ? HIGH : LOW); }
+
+void onMessage(char* topic, byte* payload, unsigned int len) {
+  String msg;
+  for (int i=0;i<len;i++) msg+=(char)payload[i];
+  if (msg.indexOf("arm")>=0 && msg.indexOf("disarm")==-1){ armed=true; }
+  else if (msg.indexOf("disarm")>=0){ armed=false; }
+  else if (msg.indexOf("volume")>=0){ int v=msg.substring(msg.indexOf(":")+1).toInt(); if(v>=0&&v<=100)volumeLevel=v; }
+  setLed();
+}
+
+void reconnect(){
+  while(!mqtt.connected()){
+    if(mqtt.connect("ESP32Client")) mqtt.subscribe(TOPIC_CMD);
+    else delay(2000);
+  }
+}
+
+void setup(){
+  Serial.begin(115200);
+  pinMode(LED_PIN,OUTPUT);
+  WiFi.begin(WIFI_SSID,WIFI_PASS);
+  while(WiFi.status()!=WL_CONNECTED){delay(500);}
+  mqtt.setServer(MQTT_HOST,MQTT_PORT);
+  mqtt.setCallback(onMessage);
+}
+
+void loop(){
+  if(!mqtt.connected()) reconnect();
+  mqtt.loop();
+  if(millis()-lastStatus>5000){
+    lastStatus=millis();
+    String payload="{\"armed\":"+String(armed)+",\"volume\":"+String(volumeLevel)+"}";
+    mqtt.publish(TOPIC_STAT,payload.c_str());
+  }
+}
+
+--------------------------------------------------------------------------------
+5) EDITS & CHECKS
+--------------------------------------------------------------------------------
+✔ server.js includes:
+   require('dotenv').config();
+✔ MySQL pool uses env variables.
+✔ MQTT connects via env variables:
+   const client = mqtt.connect(process.env.MQTT_URL, { username: process.env.MQTT_USER, password: process.env.MQTT_PASS });
+✔ .env has:
+   DB_HOST, DB_USER, DB_PASS, DB_NAME, MQTT_URL, MQTT_USER, MQTT_PASS, JWT_SECRET, PORT
+
+--------------------------------------------------------------------------------
+6) PLANETSCALE MIGRATION
+--------------------------------------------------------------------------------
+1. Export local DB:
+   mysqldump -u root -p --routines --databases anti_trespassing > anti_trespassing_full.sql
+2. Create PlanetScale DB & connect:
+   pscale auth login
+   pscale database create anti_trespassing
+   pscale connect anti_trespassing main --port 3309
+3. Import:
+   mysql -u root -p -h 127.0.0.1 -P 3309 < anti_trespassing_full.sql
+4. Copy connection credentials from PlanetScale UI and update your .env.
+
+--------------------------------------------------------------------------------
+7) HIVEMQ CLOUD SETUP
+--------------------------------------------------------------------------------
+1. Sign up at https://www.hivemq.com/mqtt-cloud-broker/
+2. Create cluster, copy broker, port (8883), username, password.
+3. Update .env:
+   MQTT_URL=tls://your-hivemq-host:8883
+   MQTT_USER=youruser
+   MQTT_PASS=yourpass
+4. Update ESP32 with same details.
+
+--------------------------------------------------------------------------------
+8) RENDER DEPLOYMENT
+--------------------------------------------------------------------------------
+1. Push project to GitHub.
+2. Create a Render Web Service:
+   - Build Command: npm install
+   - Start Command: npm start
+3. Add env vars from .env (DB, MQTT, JWT, PORT).
+4. Deploy and check Render logs.
+5. Test app via Render HTTPS URL.
+
+--------------------------------------------------------------------------------
+9) TESTING CHECKLIST
+--------------------------------------------------------------------------------
+✅ Backend on Render shows MQTT + DB connected.
+✅ Frontend loads (Render URL) → login works.
+✅ ARM/DISARM toggles ESP32 LED remotely.
+✅ ESP32 status updates appear in dashboard logs.
+✅ PlanetScale shows user, event, and device records.
+
+--------------------------------------------------------------------------------
+10) COMMON ERRORS
+--------------------------------------------------------------------------------
+- ENOTFOUND 127.0.0.1 → wrong DB_HOST or no connection.
+- MySQL permission error → missing SSL or bad user.
+- MQTT fails → broker credentials or firewall.
+- ESP32 not connecting → wrong host/port or no internet.
+
+--------------------------------------------------------------------------------
+11) USEFUL COMMANDS
+--------------------------------------------------------------------------------
+"C:\Program Files\mosquitto\mosquitto.exe" -v
+"C:\Program Files\mosquitto\mosquitto_pub.exe" -h 127.0.0.1 -t "device/esp32/commands" -m "{\"action\":\"arm\"}"
+"C:\Program Files\mosquitto\mosquitto_sub.exe" -h 127.0.0.1 -t "#" -v
+net start MySQL80
+mysqldump -u root -p anti_trespassing > dump.sql
+pscale auth login
+pscale connect anti_trespassing main --port 3309
+mysql -u root -p -h 127.0.0.1 -P 3309 < dump.sql
+
+--------------------------------------------------------------------------------
+END OF FILE
+--------------------------------------------------------------------------------
